@@ -1,0 +1,114 @@
+
+# ============================================================
+#  Docker Compose — Jenkins Local Cluster
+#  Replica local del diagrama AWS Jenkins
+# ============================================================
+
+networks:
+  jenkins-net:
+    driver: bridge
+
+volumes:
+  jenkins_home:       # EFS equivalente — datos del master
+  jenkins_agent_ws:   # workspace de agents
+  jenkins_backup:     # backup equivalente
+
+services:
+
+  # ─── Jenkins Master ───────────────────────────────────────
+  jenkins-master:
+    build:
+      context: ./jenkins-master
+      dockerfile: Dockerfile
+    container_name: jenkins-master
+    restart: unless-stopped
+    networks:
+      - jenkins-net
+    ports:
+      - "50000:50000"
+    volumes:
+      - jenkins_home:/var/jenkins_home
+      - ./casc:/var/jenkins_home/casc:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+      - jenkins_backup:/backup
+    environment:
+      - JAVA_OPTS=-Djenkins.install.runSetupWizard=false -Djenkins.model.Jenkins.logStartupPerformance=true
+      - CASC_JENKINS_CONFIG=/var/jenkins_home/casc/jenkins.yaml
+      # ── Llenar estas variables en un archivo .env ──
+      - JENKINS_ADMIN_PASSWORD=${JENKINS_ADMIN_PASSWORD}
+      - JENKINS_DEV_PASSWORD=${JENKINS_DEV_PASSWORD}
+      - GITHUB_USER=${GITHUB_USER}
+      - GITHUB_TOKEN=${GITHUB_TOKEN}
+      - GITHUB_REPO_URL=${GITHUB_REPO_URL}
+      - SLACK_BOT_TOKEN=${SLACK_BOT_TOKEN}
+      - SLACK_WORKSPACE=${SLACK_WORKSPACE}
+      - MASTER_ROLE_USER=${MASTER_ROLE_USER}
+      - MASTER_ROLE_SECRET=${MASTER_ROLE_SECRET}
+      - SLAVE_ROLE_USER=${SLAVE_ROLE_USER}
+      - SLAVE_ROLE_SECRET=${SLAVE_ROLE_SECRET}
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8080/login"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  # ─── Jenkins Agent estático ────────────────────────────────
+  jenkins-agent:
+    profiles: ["agent"]
+    image: jenkins/inbound-agent:latest
+    container_name: jenkins-agent-01
+    restart: unless-stopped
+    networks:
+      - jenkins-net
+    env_file:
+      - ./.env
+    depends_on:
+      jenkins-master:
+        condition: service_healthy
+    environment:
+      - JENKINS_URL=http://jenkins-master:8080
+      - JENKINS_AGENT_NAME=agent-static-01
+      - JENKINS_SECRET=${JENKINS_SECRET_01}
+      - JENKINS_AGENT_WORKDIR=/home/jenkins/agent
+    volumes:
+      - jenkins_agent_ws:/home/jenkins/agent
+      - /var/run/docker.sock:/var/run/docker.sock
+    user: root
+
+  # ─── Jenkins Agent estático 02 ─────────────────────────────
+  jenkins-agent-02:
+    profiles: ["agent"]
+    image: jenkins/inbound-agent:latest
+    container_name: jenkins-agent-02
+    restart: unless-stopped
+    networks:
+      - jenkins-net
+    env_file:
+      - ./.env
+    depends_on:
+      jenkins-master:
+        condition: service_healthy
+    environment:
+      - JENKINS_URL=http://jenkins-master:8080
+      - JENKINS_AGENT_NAME=agent-static-02
+      - JENKINS_SECRET=${JENKINS_SECRET_02}
+      - JENKINS_AGENT_WORKDIR=/home/jenkins/agent
+    volumes:
+      - jenkins_agent_ws:/home/jenkins/agent
+      - /var/run/docker.sock:/var/run/docker.sock
+    user: root
+
+  # ─── Nginx — Reverse Proxy (ELB equivalente) ──────────────
+  nginx:
+    image: nginx:alpine
+    container_name: jenkins-proxy
+    restart: unless-stopped
+    networks:
+      - jenkins-net
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - jenkins-master

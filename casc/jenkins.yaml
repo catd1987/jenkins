@@ -1,0 +1,223 @@
+# ============================================================
+#  Jenkins Configuration as Code (CasC)
+#  Equivalente local del diagrama AWS Jenkins Cluster
+# ============================================================
+
+jenkins:
+  systemMessage: "Jenkins Local Cluster — Replica del diagrama AWS"
+  numExecutors: 0          # Master no ejecuta jobs directamente
+  mode: EXCLUSIVE
+  labelString: "master"
+
+  # ─── Seguridad (equivalente a SAML AUTH + R53 del diagrama) ───
+  securityRealm:
+    local:
+      allowsSignup: false
+      users:
+        - id: "admin"
+          password: "${JENKINS_ADMIN_PASSWORD}"   # variable de entorno
+        - id: "developer"
+          password: "${JENKINS_DEV_PASSWORD}"
+
+  authorizationStrategy:
+    roleBased:
+      roles:
+        global:
+          - name: "admin"
+            description: "Administradores con acceso total"
+            permissions:
+              - "Overall/Administer"
+            entries:
+              - user: "admin"
+          - name: "developer"
+            description: "Desarrolladores — pueden construir y ver jobs"
+            permissions:
+              - "Overall/Read"
+              - "Job/Build"
+              - "Job/Read"
+              - "Job/Workspace"
+              - "View/Read"
+            entries:
+              - user: "developer"
+
+  # ─── Nodos / Agents (equivalente a Fargate Slave Service + task definition) ───
+  nodes:
+    - permanent:
+        name: "agent-static-01"
+        labelString: "linux docker default-agent"
+        remoteFS: "/home/jenkins/agent"
+        numExecutors: 4
+        retentionStrategy: "always"
+        launcher:
+          inbound:
+            workDirSettings:
+              disabled: false
+              workDirPath: "/home/jenkins/agent"
+              internalDir: "remoting"
+    - permanent:
+        name: "agent-static-02"
+        labelString: "linux docker default-agent"
+        remoteFS: "/home/jenkins/agent"
+        numExecutors: 4
+        retentionStrategy: "always"
+        launcher:
+          inbound:
+            workDirSettings:
+              disabled: false
+              workDirPath: "/home/jenkins/agent"
+              internalDir: "remoting"
+
+  # ─── Clouds — Docker (equivalente al Auto Scaling group) ───
+  clouds:
+    - docker:
+        name: "docker-local"
+        dockerApi:
+          dockerHost:
+            uri: "unix:///var/run/docker.sock"
+        templates:
+          # Agent genérico Linux
+          - labelString: "docker-agent"
+            dockerTemplateBase:
+              image: "jenkins/inbound-agent:latest"
+              mounts:
+                - "type=volume,src=jenkins_agent_ws,dst=/home/jenkins/agent"
+              environmentsString: |
+                JENKINS_AGENT_WORKDIR=/home/jenkins/agent
+            remoteFs: "/home/jenkins/agent"
+            connector:
+              attach:
+                user: "jenkins"
+            instanceCapStr: "5"          # máximo 5 agents simultáneos
+            retentionStrategy:
+              idleMinutes: 5             # destruir agent si inactivo 5 min
+
+          # Agent iOS (equivalente a iOS instances del diagrama)
+          - labelString: "ios-agent"
+            dockerTemplateBase:
+              image: "jenkins/inbound-agent:jdk17"
+              environmentsString: |
+                PLATFORM=ios
+                JENKINS_AGENT_WORKDIR=/home/jenkins/agent
+            remoteFs: "/home/jenkins/agent"
+            connector:
+              attach:
+                user: "jenkins"
+            instanceCapStr: "2"
+            retentionStrategy:
+              idleMinutes: 3
+
+# ─── Credenciales (equivalente a Parameter Store del diagrama) ───
+credentials:
+  system:
+    domainCredentials:
+      - credentials:
+          # Token GitHub para el repo jenkins-iac
+          - usernamePassword:
+              scope: GLOBAL
+              id: "github-credentials"
+              description: "GitHub — jenkins-iac repo"
+              username: "${GITHUB_USER}"
+              password: "${GITHUB_TOKEN}"
+
+          # Slack token para ChatOps
+          - string:
+              scope: GLOBAL
+              id: "slack-token"
+              description: "Slack Bot Token para ChatOps"
+              secret: "${SLACK_BOT_TOKEN}"
+
+          # master-role equivalente (credencial AWS o SSH)
+          - usernamePassword:
+              scope: GLOBAL
+              id: "master-role-credentials"
+              description: "Master role — acceso a Jenkins Registry"
+              username: "${MASTER_ROLE_USER}"
+              password: "${MASTER_ROLE_SECRET}"
+
+          # slave-role equivalente
+          - usernamePassword:
+              scope: GLOBAL
+              id: "slave-role-credentials"
+              description: "Slave role — task definition agents"
+              username: "${SLAVE_ROLE_USER}"
+              password: "${SLAVE_ROLE_SECRET}"
+
+# ─── Notificaciones Slack (equivalente a ChatOps: api-gateway + Lambda) ───
+unclassified:
+  slackNotifier:
+    baseUrl: "https://slack.com/api/"
+    teamDomain: "${SLACK_WORKSPACE}"
+    tokenCredentialId: "slack-token"
+    room: "#jenkins-notifications"
+    sendAs: "Jenkins-Bot"
+
+  # ─── Ubicación de Jenkins (equivalente a R53 + ELB) ───
+  location:
+    url: "http://localhost/"
+    adminAddress: "admin@jenkins.local"
+
+  # ─── GitHub (equivalente al repo jenkins-iac) ───
+  githubPluginConfig:
+    configs:
+      - name: "GitHub"
+        apiUrl: "https://api.github.com"
+        credentialsId: "github-credentials"
+        manageHooks: true
+
+jobs:
+  - script: >
+      pipelineJob('smoke-agent') {
+        displayName('smoke-agent')
+        definition {
+          cps {
+            script("""
+              pipeline {
+                agent { label 'default-agent' }
+                stages {
+                  stage('Smoke') {
+                    steps {
+                      sh '''
+                        echo "node=\$NODE_NAME"
+                        if [ "\$NODE_NAME" = "master" ] || [ "\$NODE_NAME" = "built-in" ]; then
+                          echo "ERROR: running on controller" >&2
+                          exit 1
+                        fi
+                        echo "smoke-agent-ok"
+                      '''
+                    }
+                  }
+                }
+              }
+            """)
+            sandbox()
+          }
+        }
+      }
+  - script: >
+      pipelineJob('smoke-agent-02') {
+        displayName('smoke-agent-02')
+        definition {
+          cps {
+            script("""
+              pipeline {
+                agent { label 'agent-static-02' }
+                stages {
+                  stage('Smoke') {
+                    steps {
+                      sh '''
+                        echo "node=\$NODE_NAME"
+                        if [ "\$NODE_NAME" != "agent-static-02" ]; then
+                          echo "ERROR: not running on agent-static-02" >&2
+                          exit 1
+                        fi
+                        echo "smoke-agent-02-ok"
+                      '''
+                    }
+                  }
+                }
+              }
+            """)
+            sandbox()
+          }
+        }
+      }

@@ -1,0 +1,10 @@
+configuration-as-code
+docker-plugin
+docker-workflow
+git
+github
+workflow-aggregator
+slack
+credentials-binding
+role-strategy
+job-dsl
